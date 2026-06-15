@@ -33,17 +33,33 @@ DB_PATH = os.environ.get(
 )
 TRACKED_TOOLS = {"Edit", "MultiEdit", "Write", "NotebookEdit"}
 
-# ---- 行归一化(与 ai_metrics.py 逐字节一致) --------------------------------
-_WS = re.compile(r"\s+")
+# ---- 行归一化: 从共享模块加载(唯一真相来源,杜绝与 ai_metrics.py 版本漂移)----
+# 共享模块固定放在数据库同目录 ~/.ai-metrics/normalize.py。hook 被 Claude Code
+# 从任意项目目录调起,sys.path 不含 hook 自身目录,故用绝对路径显式加载。
+import importlib.util as _ilu
 
-def normalize_line(line: str) -> str:
-    return _WS.sub(" ", line.strip())
+_NORM_PATH = os.path.join(os.path.dirname(DB_PATH), "normalize.py")
 
-def is_trivial(norm: str) -> bool:
-    return len(norm) < 6
+def _load_normalize():
+    spec = _ilu.spec_from_file_location("ai_metrics_normalize", _NORM_PATH)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"无法加载归一化模块: {_NORM_PATH}")
+    mod = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
-def line_hash(norm: str) -> str:
-    return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
+# 加载失败时让 _norm 为 None,main() 据此静默放弃本次采集(绝不污染数据库)。
+try:
+    _norm = _load_normalize()
+    normalize_line = _norm.normalize_line
+    is_trivial = _norm.is_trivial
+    line_hash = _norm.line_hash
+    is_excluded_file = _norm.is_excluded_file
+    is_excluded_line = _norm.is_excluded_line
+    NORM_VERSION = _norm.NORM_VERSION
+except Exception:
+    _norm = None
+    NORM_VERSION = -1
 
 # ---- diff 计算(与服务器版相同) --------------------------------------------
 def _diff_lines(old: str, new: str):
@@ -171,6 +187,9 @@ def open_db():
 
 # ---- main -------------------------------------------------------------------
 def main():
+    if _norm is None:
+        # 共享归一化模块加载失败 -> 放弃采集。绝不用残缺逻辑写库导致指纹错位。
+        return
     try:
         payload = json.load(sys.stdin)
     except Exception:
@@ -197,6 +216,11 @@ def main():
     rel = (os.path.relpath(os.path.abspath(abs_file), top).replace(os.sep, "/")
            if top else abs_file)
 
+    # 文件级排除: 锁文件/生成代码/构建产物/快照 不参与度量(对齐 Anthropic 官方)。
+    # 整条编辑都不记录 —— 这类文件的"产出"不应算作 AI 贡献。
+    if is_excluded_file(rel):
+        return
+
     now = time.time()
     conn = open_db()
     try:
@@ -209,6 +233,8 @@ def main():
         if repo_key:
             rows = []
             for ln in added_lines:
+                if is_excluded_line(ln):          # 超长行(疑似压缩/生成)跳过
+                    continue
                 norm = normalize_line(ln)
                 if norm and not is_trivial(norm):
                     rows.append((edit_id, repo_key, rel, line_hash(norm), now))
